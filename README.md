@@ -1,12 +1,12 @@
 # xmip-core-transport-ethercat
 
-EtherCAT transport: IEC 61158 Type 12 over raw Ethernet — datagrams with command, index, address, length and working counter, several to a frame, and a CoE mailbox transfer for a Stream larger than one; the SDO in the mailbox is the canopen technology's. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+EtherCAT transport: IEC 61158 Type 12 over raw Ethernet — datagrams with command, index, address, length and working counter, several to a frame, and a CoE mailbox transfer for a Stream larger than one; the SDO in the mailbox is the canopen technology's. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 A Send Location downloads to the object its `station`, `index` and `subindex` settings name, on the link its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that object. A target naming another still wins — `0x1002/0x2000/1` (ADR-0064, amendment 2026-11-10).
 
-A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/IlleNilsson/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
+A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
 
 The link is ethernet's (`ethernet::open_link`): an interface's raw socket on Linux, as the root's service test proves a Send Location on a veth pair whose far end is a ring of this crate's slaves (2026-11-25). A slave says when nothing waits in its transmit mailbox for the master to read (`Slave::idle`), so a ring at the far end of a wire knows a download is answered whole.
 
@@ -24,4 +24,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

@@ -3,7 +3,7 @@ name = "xmip-core-transport-ethercat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-ethercat"
+repository = "https://github.com/xmip-io/xmip-core-transport-ethercat"
 description = "EtherCAT transport: IEC 61158 Type 12 over raw Ethernet — datagrams with command, index, address, length and working counter, several to a frame, and a CoE mailbox transfer for a Stream larger than one. A xmip-core-transport technology."
 publish.workspace = true
 
