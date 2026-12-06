@@ -1,14 +1,10 @@
 # xmip-core-transport-ethercat
 
-EtherCAT transport: IEC 61158 Type 12 over raw Ethernet — datagrams with command, index, address, length and working counter, several to a frame, and a CoE mailbox transfer for a Stream larger than one; the SDO in the mailbox is the canopen technology's. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+EtherCAT (Ethernet for Control Automation Technology, IEC 61158 Type 12) over raw Ethernet: one object in a slave's dictionary, an index and a subindex on one station, is one Stream. A Receive Location reads it by an upload through the slave's mailbox in CoE (CANopen over EtherCAT); a Send Location writes it by a download, a Stream larger than one mailbox traveling as an initiate and segments. Datagrams carry command, index, address, length and working counter, several to a frame; the SDO (service data object) in the mailbox is the canopen technology's. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+The link is the ethernet technology's (`ethernet::open_link`), under EtherType `0x88a4`: a Location's address names it, `loopback` for the in-process link or an interface's raw socket on Linux. The root's service test proves a Send Location on a virtual Ethernet pair whose far end is a ring of this crate's slaves (`Slave`, `Segment`); a slave says when nothing waits in its transmit mailbox (`Slave::idle`), so a ring at the far end of a wire knows a download is answered whole.
 
-A Send Location downloads to the object its `station`, `index` and `subindex` settings name, on the link its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that object. A target naming another still wins — `0x1002/0x2000/1` (ADR-0064, amendment 2026-11-10).
-
-A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
-
-The link is ethernet's (`ethernet::open_link`): an interface's raw socket on Linux, as the root's service test proves a Send Location on a veth pair whose far end is a ring of this crate's slaves (2026-11-25). A slave says when nothing waits in its transmit mailbox for the master to read (`Slave::idle`), so a ring at the far end of a wire knows a download is answered whole.
+A Send Location downloads to the object its `station`, `index` and `subindex` settings name: it sends to the empty target (`transport::destination::OWN`), read through `transport::destination::named`. A target naming another still wins, `ethercat://<link>/0x1002/0x2000/1` or a bare `0x1002/0x2000/1` (ADR-0064, amendment 2026-11-10), its `0x` numbers read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec), which refuses a sign. The origin URI names the link, the station and the object, `ethercat://<link>/0x1001/0x2000/0`, and a receive carries the station address to the identity gates (`ETHERCAT_STATION_ADDRESS`).
 
 ## Acknowledgement
 
@@ -17,9 +13,23 @@ consumes nothing at the slave. Its verdict therefore has nothing to tell the
 slave, whichever it is: a receive cycle that did not complete loses nothing,
 and the next upload reads the object again. The object's bytes arrive whole.
 
+## Security
+
+- **The wire.** The host's, both ways: the Ethernet segment the ring is wired to.
+- **What it presents.** Nothing. A Location naming a `secret` is refused as the node starts.
+- **Not spoken yet.** Nothing: EtherCAT's standard defines no protection of the wire and no proof of who the master is (open problem 278).
+
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `source`, `station`, `index`, `subindex` and `timeout`, and `SCHEMES`, `ethercat`. The object a Stream travels as and the wait `timeout` defaults to, `STREAM_OBJECT` and `TIMEOUT`, are there too, and the code reads them from there; `STREAM_OBJECT` is at the crate's root as well. It is the same on every operating system, those without the kernel's raw socket included. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the ethernet technology it rides on and the canopen technology whose SDO it speaks among them — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an `EtherCAT` Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings below and the scheme `ethercat`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The `index` and `subindex` settings and the object a Stream travels as, `STREAM_OBJECT`, are the canopen technology's declaration's, taken from there; the code reads `STREAM_OBJECT` and `TIMEOUT` from the declaration. It is the same on every operating system, those without the kernel's raw socket included.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `source` | both | required | the MAC (media access control) address the master sends from |
+| `station` | both | required | the slave's configured station address |
+| `index` | both | `0x2000` | the object's index in the slave's dictionary |
+| `subindex` | both | `0` | the object's subindex under its index |
+| `timeout` | both | 1 second | how long a silent ring or mailbox is waited on |
 
 ## Verification
 
