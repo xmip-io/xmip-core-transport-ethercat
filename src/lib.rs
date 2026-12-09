@@ -157,23 +157,14 @@ impl EtherCatTransport {
             datagram::ETHERTYPE,
             &payload,
         )?)?;
-        // A wait too long for the clock to say never ends.
-        let deadline = Instant::now().checked_add(self.timeout);
-        loop {
-            if let Some(frame) = self.link.receive(self.timeout)?
-                && frame.ethertype == datagram::ETHERTYPE
-                && let Ok(back) = datagram::decode(&frame.payload)
-                && back.first().is_some_and(|first| first.index == index)
-            {
-                return Ok(back);
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(protocol_error(
-                    "the ring did not answer before the deadline",
-                ));
-            }
-            std::thread::yield_now();
-        }
+        let back = self.link.awaiting(self.timeout, |frame| {
+            // A frame that is not this exchange coming back is not ours.
+            Ok(frame
+                .filter(|frame| frame.ethertype == datagram::ETHERTYPE)
+                .and_then(|frame| datagram::decode(&frame.payload).ok())
+                .filter(|back| back.first().is_some_and(|first| first.index == index)))
+        })?;
+        back.ok_or_else(|| protocol_error("the ring did not answer before the deadline"))
     }
 
     /// How many slaves are on the ring: a broadcast read's working counter.
