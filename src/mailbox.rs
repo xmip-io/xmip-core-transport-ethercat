@@ -124,10 +124,6 @@ impl Message {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads the mailboxes it built at known places"
-)]
 mod tests {
     use super::*;
     use canopen::sdo::{ABORT_NO_OBJECT, Opening};

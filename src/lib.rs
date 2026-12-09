@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 // A wire parser: what the wire says is counted and indexed checked
 // (learn-rust-design.md rule 13).
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that are objects in an `EtherCAT` slave's dictionary. One
 //! object — an index and a subindex on one station — is one Stream:

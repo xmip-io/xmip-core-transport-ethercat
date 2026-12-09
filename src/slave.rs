@@ -215,10 +215,6 @@ impl Link for Segment {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads the datagrams it passed by their place in the frame"
-)]
 mod tests {
     use super::*;
     use canopen::sdo::Opening;
