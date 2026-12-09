@@ -362,15 +362,12 @@ mod tests {
     use transport::Configured;
     use transport::payload::edge_payloads;
     use xcore::settings::Applies;
-    use xcore::settings::Given;
+    use xcore::settings::{Given, given};
 
     #[test]
     fn a_send_location_downloads_to_its_object_and_a_target_naming_another_wins() {
         let given = [
-            (
-                "source".to_string(),
-                Given::Text("02:00:00:00:00:01".to_string()),
-            ),
+            given("source", "02:00:00:00:00:01"),
             ("station".to_string(), Given::Integer(0x1001)),
             ("index".to_string(), Given::Integer(0x6000)),
         ];
@@ -400,12 +397,9 @@ mod tests {
 
     #[test]
     fn ethercat_declares_its_settings_and_reads_through_them() {
-        assert_eq!(EtherCatTransport::SETTINGS.problems(), Vec::<String>::new());
+        EtherCatTransport::SETTINGS.assert_sound();
         let given = [
-            (
-                "source".to_string(),
-                Given::Text("02:00:00:00:00:01".to_string()),
-            ),
+            given("source", "02:00:00:00:00:01"),
             ("station".to_string(), Given::Integer(0x1001)),
             ("subindex".to_string(), Given::Integer(2)),
         ];
