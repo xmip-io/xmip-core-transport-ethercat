@@ -103,6 +103,22 @@ pub struct EtherCatTransport {
     next_index: Arc<AtomicU8>,
 }
 
+/// The link by its name, which is all a link says of itself.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for EtherCatTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EtherCatTransport")
+            .field("link", &self.link.name())
+            .field("source", &self.source)
+            .field("station", &self.station)
+            .field("index", &self.index)
+            .field("subindex", &self.subindex)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "default")]
 impl EtherCatTransport {
     /// A master on `link` sending from `source`, speaking to `station`
@@ -156,14 +172,12 @@ impl EtherCatTransport {
         )?)?;
         let deadline = Instant::now() + self.timeout;
         loop {
-            if let Some(frame) = self.link.receive(self.timeout)? {
-                if frame.ethertype == datagram::ETHERTYPE
-                    && let Ok(back) = datagram::decode(&frame.payload)
-                    && back.first().is_some_and(|first| first.index == index)
-                {
-                    return Ok(back);
-                }
-                continue;
+            if let Some(frame) = self.link.receive(self.timeout)?
+                && frame.ethertype == datagram::ETHERTYPE
+                && let Ok(back) = datagram::decode(&frame.payload)
+                && back.first().is_some_and(|first| first.index == index)
+            {
+                return Ok(back);
             }
             if Instant::now() >= deadline {
                 return Err(protocol_error(
@@ -180,7 +194,7 @@ impl EtherCatTransport {
     /// As [`Self::exchange`].
     pub fn count(&self) -> Result<u16> {
         let back = self.exchange(vec![Datagram::at(Command::Brd, 0, AL_STATUS, &[0; 2])?])?;
-        Ok(back.first().map_or(0, |first| first.working_counter))
+        Ok(back.first().map_or_default(|first| first.working_counter))
     }
 
     /// One mailbox call to `station`: the message into its receive
@@ -191,8 +205,13 @@ impl EtherCatTransport {
     /// A station that is not there, not operational, or does not answer.
     pub fn call(&self, station: u16, sdo: &Sdo) -> Result<Sdo> {
         let counter = (self.next_index.load(Ordering::Relaxed) & 0x07).max(1);
-        let sdo = sdo.clone();
-        let message = Message { counter, sdo }.encode()?;
+        // The callback canopen's client gives an SDO borrowed, and the
+        // message owns the one it carries.
+        let message = Message {
+            counter,
+            sdo: sdo.clone(),
+        }
+        .encode()?;
         let back = self.exchange(vec![
             Datagram::at(Command::Fpwr, station, RECEIVE_MAILBOX, &message)?,
             Datagram::at(Command::Fprd, station, AL_STATUS, &[0; 2])?,
@@ -202,7 +221,15 @@ impl EtherCatTransport {
                 "station {station:#06x} is not on the ring"
             )));
         }
-        let status = u16::from_le_bytes([back[1].data[0], back[1].data[1]]);
+        let status = back
+            .get(1)
+            .and_then(|al| al.data.first_chunk())
+            .map(|status| u16::from_le_bytes(*status))
+            .ok_or_else(|| {
+                protocol_error(format!(
+                    "station {station:#06x} answered without its AL status"
+                ))
+            })?;
         if status != OPERATIONAL {
             return Err(protocol_error(format!(
                 "station {station:#06x} is in AL state {status:#06x}"
@@ -211,9 +238,10 @@ impl EtherCatTransport {
         let deadline = Instant::now() + self.timeout;
         loop {
             let read = Datagram::at(Command::Fprd, station, TRANSMIT_MAILBOX, &[0; MAILBOX_SIZE])?;
-            let back = self.exchange(vec![read])?;
-            if back[0].working_counter == 1 {
-                return Ok(Message::decode(&back[0].data)?.sdo);
+            if let Some(answer) = self.exchange(vec![read])?.first()
+                && answer.working_counter == 1
+            {
+                return Ok(Message::decode(&answer.data)?.sdo);
             }
             if Instant::now() >= deadline {
                 return Err(protocol_error(
@@ -241,12 +269,7 @@ impl EtherCatTransport {
 
     /// The station and object a target names, or the configured ones.
     fn resolve(&self, target: &str) -> Result<(u16, u16, u8)> {
-        let path = match Target::under(Self::SCHEMES, target)
-            .map(|named| (named.authority(), named.path()))
-        {
-            Some((_, path)) => path,
-            None => target,
-        };
+        let path = Target::under(Self::SCHEMES, target).map_or(target, |named| named.path());
         let Some(path) = transport::destination::named(path) else {
             return Ok((self.station, self.index, self.subindex));
         };

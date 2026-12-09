@@ -37,6 +37,17 @@ pub struct Slave {
     transmit_mailbox: Option<Vec<u8>>,
 }
 
+/// The SDO server has no `Debug` of its own: its dictionary is left out.
+impl std::fmt::Debug for Slave {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Slave")
+            .field("station", &self.station)
+            .field("transmit_mailbox", &self.transmit_mailbox)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Slave {
     /// A slave at `station`, operational, holding device type `0x0000_0000`
     /// at `0x1000:00` and nothing else.
@@ -147,12 +158,14 @@ impl Slave {
 
 /// A ring of slaves on an in-process link: the frame the master transmits
 /// passes every slave in order and is what the master receives next.
+#[derive(Debug)]
 pub struct Segment {
     slaves: Mutex<Vec<Slave>>,
     to_master: Mutex<VecDeque<Frame>>,
 }
 
 impl Segment {
+    /// A ring of `slaves`, in the order a frame passes them.
     #[must_use]
     pub fn new(slaves: Vec<Slave>) -> Self {
         Self {

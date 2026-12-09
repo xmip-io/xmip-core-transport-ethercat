@@ -14,6 +14,7 @@
 //! as ETG.1000.6 section 5.6 says.
 
 use canopen::sdo::{Sdo, Window};
+use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
 
 /// Where the master writes: the receive mailbox's offset in a slave.
@@ -60,7 +61,8 @@ impl Message {
     /// The message as the mailbox holds it: header, `CoE` header, SDO.
     ///
     /// # Errors
-    /// What [`Sdo::encode`] refuses.
+    /// What [`Sdo::encode`] refuses, or an SDO longer than a mailbox
+    /// length says.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let body = self.sdo.encode()?;
         let service = if self.sdo.is_request() {
@@ -68,13 +70,19 @@ impl Message {
         } else {
             SDO_RESPONSE
         };
+        let length = u16::try_from(2 + body.len()).map_err(|_| {
+            protocol_error(format!(
+                "an SDO of {} bytes is longer than a mailbox length says",
+                body.len()
+            ))
+        })?;
         let mut out = Vec::with_capacity(8 + body.len());
-        out.extend_from_slice(&u16::try_from(2 + body.len()).unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.push(0);
-        out.push(TYPE_COE | ((self.counter & 0x07) << 4));
-        out.extend_from_slice(&(u16::from(service) << 12).to_le_bytes());
-        out.extend_from_slice(&body);
+        out.u16_le(length)
+            .u16_le(0)
+            .byte(0)
+            .byte(TYPE_COE | ((self.counter & 0x07) << 4))
+            .u16_le(u16::from(service) << 12)
+            .bytes(&body);
         Ok(out)
     }
 
@@ -95,8 +103,8 @@ impl Message {
             return Err(protocol_error("a mailbox protocol that is not CoE"));
         }
         let counter = bytes[5] >> 4;
-        let service = u8::try_from(u16::from_le_bytes([bytes[6], bytes[7]]) >> 12).unwrap_or(0);
-        let request = match service {
+        // The service is the top four bits of the little-endian CoE header.
+        let request = match bytes[7] >> 4 {
             SDO_REQUEST => true,
             SDO_RESPONSE => false,
             other => return Err(protocol_error(format!("CoE service {other} is not an SDO"))),

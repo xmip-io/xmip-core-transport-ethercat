@@ -9,7 +9,10 @@
 //! offset into that slave's memory; for a logical command it is thirty-two
 //! bits into the memory the fieldbus memory management units map.
 
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
 use net::ceiling;
+use transport::TransportError;
 use transport::error::{Result, protocol_error};
 
 /// The `EtherType` every `EtherCAT` frame carries.
@@ -52,12 +55,13 @@ pub enum Command {
     Frmw = 14,
 }
 
-impl Command {
-    /// The command a code names.
-    ///
+/// The command a code names.
+impl TryFrom<u8> for Command {
+    type Error = TransportError;
+
     /// # Errors
     /// A code outside the fifteen.
-    pub fn from_code(code: u8) -> Result<Self> {
+    fn try_from(code: u8) -> Result<Self> {
         Ok(match code {
             0 => Self::Nop,
             1 => Self::Aprd,
@@ -81,7 +85,9 @@ impl Command {
             }
         })
     }
+}
 
+impl Command {
     /// True where the slave fills the data in.
     #[must_use]
     pub const fn reads(self) -> bool {
@@ -192,23 +198,35 @@ pub fn encode(datagrams: &[Datagram]) -> Result<Vec<u8>> {
         .sum();
     ceiling::within(length, FRAME_DATA_MAX, "one frame's datagrams carry")?;
     let mut out = Vec::with_capacity(2 + length);
-    let header = u16::try_from(length).unwrap_or(0) | 0x1000;
-    out.extend_from_slice(&header.to_le_bytes());
+    out.u16_le(eleven_bits(length)? | 0x1000);
     let last = datagrams.len() - 1;
     for (n, datagram) in datagrams.iter().enumerate() {
-        out.push(datagram.command as u8);
-        out.push(datagram.index);
-        out.extend_from_slice(&datagram.address.to_le_bytes());
-        let mut len = u16::try_from(datagram.data.len()).unwrap_or(0) & LENGTH_MASK;
+        let mut len = eleven_bits(datagram.data.len())?;
         if n < last {
             len |= 0x8000;
         }
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&datagram.interrupt.to_le_bytes());
-        out.extend_from_slice(&datagram.data);
-        out.extend_from_slice(&datagram.working_counter.to_le_bytes());
+        out.byte(datagram.command as u8)
+            .byte(datagram.index)
+            .u32_le(datagram.address)
+            .u16_le(len)
+            .u16_le(datagram.interrupt)
+            .bytes(&datagram.data)
+            .u16_le(datagram.working_counter);
     }
     Ok(out)
+}
+
+/// `length` as the eleven bits a length field has: a slave's ring encodes
+/// again what it decoded, so a length here may have come off the wire.
+fn eleven_bits(length: usize) -> Result<u16> {
+    u16::try_from(length)
+        .ok()
+        .filter(|bits| *bits <= LENGTH_MASK)
+        .ok_or_else(|| {
+            protocol_error(format!(
+                "{length} bytes is more than an EtherCAT length says"
+            ))
+        })
 }
 
 /// The datagrams one frame's payload carries.
@@ -217,46 +235,43 @@ pub fn encode(datagrams: &[Datagram]) -> Result<Vec<u8>> {
 /// A header that is not type 1, a length past the end, a command no slave
 /// knows, or a last datagram that says more follow.
 pub fn decode(payload: &[u8]) -> Result<Vec<Datagram>> {
-    let header = payload
-        .get(..2)
-        .map(|h| u16::from_le_bytes([h[0], h[1]]))
-        .ok_or_else(|| protocol_error("shorter than an EtherCAT header"))?;
+    let mut cursor = Cursor::new(payload);
+    let header = cursor
+        .u16_le()
+        .map_err(|_| protocol_error("shorter than an EtherCAT header"))?;
     if header >> 12 != 1 {
         return Err(protocol_error("an EtherCAT header that is not type 1"));
     }
-    let length = usize::from(header & LENGTH_MASK);
-    let body = payload
-        .get(2..2 + length)
-        .ok_or_else(|| protocol_error("an EtherCAT length past the end of the frame"))?;
+    let mut body = Cursor::new(
+        cursor
+            .take(usize::from(header & LENGTH_MASK))
+            .map_err(|_| protocol_error("an EtherCAT length past the end of the frame"))?,
+    );
     let mut datagrams = Vec::new();
-    let mut at = 0;
     loop {
         let fixed = body
-            .get(at..at + 10)
-            .ok_or_else(|| protocol_error("a datagram shorter than its header"))?;
+            .take(10)
+            .map_err(|_| protocol_error("a datagram shorter than its header"))?;
         let len = u16::from_le_bytes([fixed[6], fixed[7]]);
-        let data_len = usize::from(len & LENGTH_MASK);
-        let more = len & 0x8000 != 0;
         let data = body
-            .get(at + 10..at + 10 + data_len)
-            .ok_or_else(|| protocol_error("a datagram length past the end"))?;
-        let counter = body
-            .get(at + 10 + data_len..at + 12 + data_len)
-            .ok_or_else(|| protocol_error("a datagram without its working counter"))?;
+            .take(usize::from(len & LENGTH_MASK))
+            .map_err(|_| protocol_error("a datagram length past the end"))?;
+        let working_counter = body
+            .u16_le()
+            .map_err(|_| protocol_error("a datagram without its working counter"))?;
         datagrams.push(Datagram {
-            command: Command::from_code(fixed[0])?,
+            command: Command::try_from(fixed[0])?,
             index: fixed[1],
             address: u32::from_le_bytes([fixed[2], fixed[3], fixed[4], fixed[5]]),
             interrupt: u16::from_le_bytes([fixed[8], fixed[9]]),
             data: data.to_vec(),
-            working_counter: u16::from_le_bytes([counter[0], counter[1]]),
+            working_counter,
         });
-        at += DATAGRAM_OVERHEAD + data_len;
-        if !more {
+        if len & 0x8000 == 0 {
             break;
         }
     }
-    if at != body.len() {
+    if !body.is_empty() {
         return Err(protocol_error("bytes after the last datagram"));
     }
     Ok(datagrams)
@@ -291,7 +306,7 @@ mod tests {
         assert!(!Command::Aprd.writes());
         assert!(Command::Lrw.reads() && Command::Lrw.writes());
         assert!(!Command::Nop.reads() && !Command::Nop.writes());
-        assert_eq!(Command::from_code(14).expect("frmw"), Command::Frmw);
+        assert_eq!(Command::try_from(14).expect("frmw"), Command::Frmw);
     }
 
     #[test]
@@ -312,6 +327,6 @@ mod tests {
         assert!(Datagram::new(Command::Lwr, 0, &[0; DATAGRAM_DATA_MAX + 1]).is_err());
         let one = Datagram::new(Command::Lwr, 0, &[0; DATAGRAM_DATA_MAX]).expect("brim");
         assert!(encode(&[one.clone(), one]).is_err(), "two at the brim");
-        assert!(Command::from_code(15).is_err());
+        assert!(Command::try_from(15).is_err());
     }
 }
