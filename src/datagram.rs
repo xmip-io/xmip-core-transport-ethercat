@@ -30,6 +30,8 @@ const DATAGRAM_DATA_MAX: usize = FRAME_DATA_MAX - DATAGRAM_OVERHEAD;
 
 /// The eleven bits a length field has.
 const LENGTH_MASK: u16 = 0x07ff;
+/// The bit of a datagram's length field that says another follows it.
+const MORE_FOLLOW: u16 = 0x8000;
 
 /// What a datagram asks of the slaves it reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,18 +139,19 @@ pub struct Datagram {
 }
 
 impl Datagram {
-    /// A datagram, refusing data over [`DATAGRAM_DATA_MAX`].
+    /// A datagram carrying `data`, refusing data over [`DATAGRAM_DATA_MAX`].
     ///
     /// # Errors
     /// Data that no frame carries.
-    pub fn new(command: Command, address: u32, data: &[u8]) -> Result<Self> {
+    pub fn new(command: Command, address: u32, data: impl Into<Vec<u8>>) -> Result<Self> {
+        let data = data.into();
         ceiling::within(data.len(), DATAGRAM_DATA_MAX, "one datagram carries")?;
         Ok(Self {
             command,
             index: 0,
             address,
             interrupt: 0,
-            data: data.to_vec(),
+            data,
             working_counter: 0,
         })
     }
@@ -157,7 +160,12 @@ impl Datagram {
     ///
     /// # Errors
     /// As [`Datagram::new`].
-    pub fn at(command: Command, station: u16, offset: u16, data: &[u8]) -> Result<Self> {
+    pub fn at(
+        command: Command,
+        station: u16,
+        offset: u16,
+        data: impl Into<Vec<u8>>,
+    ) -> Result<Self> {
         Self::new(
             command,
             u32::from(station) | (u32::from(offset) << 16),
@@ -192,18 +200,19 @@ pub fn encode(datagrams: &[Datagram]) -> Result<Vec<u8>> {
     if datagrams.is_empty() {
         return Err(protocol_error("a frame with no datagram"));
     }
-    let length: usize = datagrams
+    // A length past what a usize holds is past the ceiling as well.
+    let length = datagrams
         .iter()
-        .map(|datagram| DATAGRAM_OVERHEAD + datagram.data.len())
-        .sum();
+        .map(|datagram| datagram.data.len().saturating_add(DATAGRAM_OVERHEAD))
+        .fold(0, usize::saturating_add);
     ceiling::within(length, FRAME_DATA_MAX, "one frame's datagrams carry")?;
-    let mut out = Vec::with_capacity(2 + length);
+    let mut out = Vec::with_capacity(length.saturating_add(2));
     out.u16_le(eleven_bits(length)? | 0x1000);
-    let last = datagrams.len() - 1;
-    for (n, datagram) in datagrams.iter().enumerate() {
+    let mut remaining = datagrams.iter().peekable();
+    while let Some(datagram) = remaining.next() {
         let mut len = eleven_bits(datagram.data.len())?;
-        if n < last {
-            len |= 0x8000;
+        if remaining.peek().is_some() {
+            len |= MORE_FOLLOW;
         }
         out.byte(datagram.command as u8)
             .byte(datagram.index)
@@ -238,36 +247,42 @@ pub fn decode(payload: &[u8]) -> Result<Vec<Datagram>> {
     let mut cursor = Cursor::new(payload);
     let header = cursor
         .u16_le()
-        .map_err(|_| protocol_error("shorter than an EtherCAT header"))?;
+        .map_err(|short| protocol_error(format!("shorter than an EtherCAT header: {short}")))?;
     if header >> 12 != 1 {
         return Err(protocol_error("an EtherCAT header that is not type 1"));
     }
-    let mut body = Cursor::new(
-        cursor
-            .take(usize::from(header & LENGTH_MASK))
-            .map_err(|_| protocol_error("an EtherCAT length past the end of the frame"))?,
-    );
+    let mut body = Cursor::new(cursor.take(usize::from(header & LENGTH_MASK)).map_err(
+        |short| {
+            protocol_error(format!(
+                "an EtherCAT length past the end of the frame: {short}"
+            ))
+        },
+    )?);
     let mut datagrams = Vec::new();
     loop {
-        let fixed = body
-            .take(10)
-            .map_err(|_| protocol_error("a datagram shorter than its header"))?;
-        let len = u16::from_le_bytes([fixed[6], fixed[7]]);
+        let mut fixed = Cursor::new(body.take(10).map_err(|short| {
+            protocol_error(format!("a datagram shorter than its header: {short}"))
+        })?);
+        let command = Command::try_from(fixed.byte()?)?;
+        let index = fixed.byte()?;
+        let address = fixed.u32_le()?;
+        let len = fixed.u16_le()?;
+        let interrupt = fixed.u16_le()?;
         let data = body
             .take(usize::from(len & LENGTH_MASK))
-            .map_err(|_| protocol_error("a datagram length past the end"))?;
-        let working_counter = body
-            .u16_le()
-            .map_err(|_| protocol_error("a datagram without its working counter"))?;
+            .map_err(|short| protocol_error(format!("a datagram length past the end: {short}")))?;
+        let working_counter = body.u16_le().map_err(|short| {
+            protocol_error(format!("a datagram without its working counter: {short}"))
+        })?;
         datagrams.push(Datagram {
-            command: Command::try_from(fixed[0])?,
-            index: fixed[1],
-            address: u32::from_le_bytes([fixed[2], fixed[3], fixed[4], fixed[5]]),
-            interrupt: u16::from_le_bytes([fixed[8], fixed[9]]),
+            command,
+            index,
+            address,
+            interrupt,
             data: data.to_vec(),
             working_counter,
         });
-        if len & 0x8000 == 0 {
+        if len & MORE_FOLLOW == 0 {
             break;
         }
     }
@@ -278,14 +293,18 @@ pub fn decode(payload: &[u8]) -> Result<Vec<Datagram>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test reads and breaks the frames it built at known places"
+)]
 mod tests {
     use super::*;
 
     #[test]
     fn two_datagrams_ride_one_frame_and_decode_back() {
-        let mut first = Datagram::at(Command::Fpwr, 0x1001, 0x1000, &[1, 2, 3]).expect("fpwr");
+        let mut first = Datagram::at(Command::Fpwr, 0x1001, 0x1000, [1, 2, 3]).expect("fpwr");
         first.index = 7;
-        let second = Datagram::at(Command::Fprd, 0x1001, 0x0130, &[0, 0]).expect("fprd");
+        let second = Datagram::at(Command::Fprd, 0x1001, 0x0130, [0, 0]).expect("fprd");
         let payload = encode(&[first.clone(), second.clone()]).expect("encode");
         assert_eq!(&payload[..2], &[0x1d, 0x10], "29 bytes, type 1");
         assert_eq!(&payload[2..8], &[5, 7, 0x01, 0x10, 0x00, 0x10]);
@@ -298,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_position_is_incremented_as_a_slave_passes_it() {
-        let mut datagram = Datagram::at(Command::Aprd, 0, 0x0010, &[0; 2]).expect("aprd");
+        let mut datagram = Datagram::at(Command::Aprd, 0, 0x0010, [0; 2]).expect("aprd");
         datagram.set_station(datagram.station().wrapping_add(1));
         assert_eq!(datagram.station(), 1);
         assert_eq!(datagram.offset(), 0x0010);
@@ -317,15 +336,15 @@ mod tests {
             "type 2"
         );
         assert!(decode(&[0x0c, 0x10, 0, 0]).is_err(), "length past the end");
-        let mut bad = encode(&[Datagram::new(Command::Nop, 0, &[]).expect("nop")]).expect("ok");
+        let mut bad = encode(&[Datagram::new(Command::Nop, 0, []).expect("nop")]).expect("ok");
         bad[2] = 15;
         assert!(decode(&bad).is_err(), "command 15");
-        let mut more = encode(&[Datagram::new(Command::Nop, 0, &[]).expect("nop")]).expect("ok");
+        let mut more = encode(&[Datagram::new(Command::Nop, 0, []).expect("nop")]).expect("ok");
         more[9] = 0x80;
         assert!(decode(&more).is_err(), "the last says more follow");
         assert!(encode(&[]).is_err(), "no datagram");
-        assert!(Datagram::new(Command::Lwr, 0, &[0; DATAGRAM_DATA_MAX + 1]).is_err());
-        let one = Datagram::new(Command::Lwr, 0, &[0; DATAGRAM_DATA_MAX]).expect("brim");
+        assert!(Datagram::new(Command::Lwr, 0, [0; DATAGRAM_DATA_MAX + 1]).is_err());
+        let one = Datagram::new(Command::Lwr, 0, [0; DATAGRAM_DATA_MAX]).expect("brim");
         assert!(encode(&[one.clone(), one]).is_err(), "two at the brim");
         assert!(Command::try_from(15).is_err());
     }

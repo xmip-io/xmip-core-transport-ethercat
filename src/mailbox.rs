@@ -24,6 +24,9 @@ pub const TRANSMIT_MAILBOX: u16 = 0x1100;
 /// The size of either mailbox.
 pub const MAILBOX_SIZE: usize = 256;
 
+/// The `CoE` header between the mailbox header and the SDO, which the
+/// mailbox length counts.
+const COE_HEADER: u16 = 2;
 /// Mailbox header, `CoE` header, and the SDO's eight bytes before data.
 const INITIATE_OVERHEAD: usize = 6 + 2 + 8;
 /// Mailbox header, `CoE` header, and the SDO's one command byte.
@@ -70,13 +73,16 @@ impl Message {
         } else {
             SDO_RESPONSE
         };
-        let length = u16::try_from(2 + body.len()).map_err(|_| {
-            protocol_error(format!(
-                "an SDO of {} bytes is longer than a mailbox length says",
-                body.len()
-            ))
-        })?;
-        let mut out = Vec::with_capacity(8 + body.len());
+        let length = u16::try_from(body.len())
+            .ok()
+            .and_then(|sdo| sdo.checked_add(COE_HEADER))
+            .ok_or_else(|| {
+                protocol_error(format!(
+                    "an SDO of {} bytes is longer than a mailbox length says",
+                    body.len()
+                ))
+            })?;
+        let mut out = Vec::with_capacity(body.len().saturating_add(8));
         out.u16_le(length)
             .u16_le(0)
             .byte(0)
@@ -92,19 +98,20 @@ impl Message {
     /// Shorter than its headers, a length past the end, a protocol that is
     /// not `CoE`, or a service that is not an SDO.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 8 {
-            return Err(protocol_error("a mailbox shorter than its headers"));
-        }
-        let length = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-        let body = bytes
-            .get(8..6 + length)
+        let (&[low, high, _, _, _, kind, _, coe], rest) = bytes
+            .split_first_chunk::<8>()
+            .ok_or_else(|| protocol_error("a mailbox shorter than its headers"))?;
+        // The length counts the CoE header before the SDO.
+        let body = usize::from(u16::from_le_bytes([low, high]))
+            .checked_sub(usize::from(COE_HEADER))
+            .and_then(|sdo| rest.get(..sdo))
             .ok_or_else(|| protocol_error("a mailbox length past the end"))?;
-        if bytes[5] & 0x0f != TYPE_COE {
+        if kind & 0x0f != TYPE_COE {
             return Err(protocol_error("a mailbox protocol that is not CoE"));
         }
-        let counter = bytes[5] >> 4;
+        let counter = kind >> 4;
         // The service is the top four bits of the little-endian CoE header.
-        let request = match bytes[7] >> 4 {
+        let request = match coe >> 4 {
             SDO_REQUEST => true,
             SDO_RESPONSE => false,
             other => return Err(protocol_error(format!("CoE service {other} is not an SDO"))),
@@ -117,6 +124,10 @@ impl Message {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test reads the mailboxes it built at known places"
+)]
 mod tests {
     use super::*;
     use canopen::sdo::{ABORT_NO_OBJECT, Opening};

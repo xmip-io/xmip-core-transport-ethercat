@@ -2,6 +2,8 @@
 //! the settings its [`declaration`](crate::declaration) declares once
 //! (ADR-0064, amendments 2026-09-26 and 2026-11-26).
 
+use std::num::TryFromIntError;
+
 use ethernet::Mac;
 use transport::Configured;
 use transport::error::{Result, protocol_error};
@@ -26,12 +28,15 @@ impl Configured for EtherCatTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let link = ethernet::open_link(address)?;
         let source: Mac = settings.text("source").parse()?;
-        let out_of_range = |name: &str| protocol_error(format!("{name} out of range"));
-        let station =
-            u16::try_from(settings.integer("station")).map_err(|_| out_of_range("station"))?;
-        let index = u16::try_from(settings.integer("index")).map_err(|_| out_of_range("index"))?;
-        let subindex =
-            u8::try_from(settings.integer("subindex")).map_err(|_| out_of_range("subindex"))?;
+        let out_of_range = |name: &str, wide: TryFromIntError| {
+            protocol_error(format!("{name} out of range: {wide}"))
+        };
+        let station = u16::try_from(settings.integer("station"))
+            .map_err(|wide| out_of_range("station", wide))?;
+        let index =
+            u16::try_from(settings.integer("index")).map_err(|wide| out_of_range("index", wide))?;
+        let subindex = u8::try_from(settings.integer("subindex"))
+            .map_err(|wide| out_of_range("subindex", wide))?;
         Ok(Self::new(link, source, station).about(index, subindex))
     }
 }

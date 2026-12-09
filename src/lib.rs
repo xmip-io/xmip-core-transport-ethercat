@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// A wire parser: what the wire says is counted and indexed checked
+// (learn-rust-design.md rule 13).
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that are objects in an `EtherCAT` slave's dictionary. One
 //! object — an index and a subindex on one station — is one Stream:
@@ -92,7 +95,7 @@ const LOOPBACK_STATION: u16 = 0x1001;
 
 /// The master's side of one link, addressing one station's one object.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EtherCatTransport {
     link: Arc<dyn Link>,
     source: Mac,
@@ -101,22 +104,6 @@ pub struct EtherCatTransport {
     subindex: u8,
     timeout: Duration,
     next_index: Arc<AtomicU8>,
-}
-
-/// The link by its name, which is all a link says of itself.
-#[cfg(feature = "default")]
-impl std::fmt::Debug for EtherCatTransport {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("EtherCatTransport")
-            .field("link", &self.link.name())
-            .field("source", &self.source)
-            .field("station", &self.station)
-            .field("index", &self.index)
-            .field("subindex", &self.subindex)
-            .field("timeout", &self.timeout)
-            .finish_non_exhaustive()
-    }
 }
 
 #[cfg(feature = "default")]
@@ -170,7 +157,8 @@ impl EtherCatTransport {
             datagram::ETHERTYPE,
             &payload,
         )?)?;
-        let deadline = Instant::now() + self.timeout;
+        // A wait too long for the clock to say never ends.
+        let deadline = Instant::now().checked_add(self.timeout);
         loop {
             if let Some(frame) = self.link.receive(self.timeout)?
                 && frame.ethertype == datagram::ETHERTYPE
@@ -179,7 +167,7 @@ impl EtherCatTransport {
             {
                 return Ok(back);
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(protocol_error(
                     "the ring did not answer before the deadline",
                 ));
@@ -193,7 +181,7 @@ impl EtherCatTransport {
     /// # Errors
     /// As [`Self::exchange`].
     pub fn count(&self) -> Result<u16> {
-        let back = self.exchange(vec![Datagram::at(Command::Brd, 0, AL_STATUS, &[0; 2])?])?;
+        let back = self.exchange(vec![Datagram::at(Command::Brd, 0, AL_STATUS, [0; 2])?])?;
         Ok(back.first().map_or_default(|first| first.working_counter))
     }
 
@@ -203,18 +191,12 @@ impl EtherCatTransport {
     ///
     /// # Errors
     /// A station that is not there, not operational, or does not answer.
-    pub fn call(&self, station: u16, sdo: &Sdo) -> Result<Sdo> {
+    pub fn call(&self, station: u16, sdo: Sdo) -> Result<Sdo> {
         let counter = (self.next_index.load(Ordering::Relaxed) & 0x07).max(1);
-        // The callback canopen's client gives an SDO borrowed, and the
-        // message owns the one it carries.
-        let message = Message {
-            counter,
-            sdo: sdo.clone(),
-        }
-        .encode()?;
+        let message = Message { counter, sdo }.encode()?;
         let back = self.exchange(vec![
-            Datagram::at(Command::Fpwr, station, RECEIVE_MAILBOX, &message)?,
-            Datagram::at(Command::Fprd, station, AL_STATUS, &[0; 2])?,
+            Datagram::at(Command::Fpwr, station, RECEIVE_MAILBOX, message)?,
+            Datagram::at(Command::Fprd, station, AL_STATUS, [0; 2])?,
         ])?;
         if back.iter().any(|datagram| datagram.working_counter != 1) {
             return Err(protocol_error(format!(
@@ -235,15 +217,16 @@ impl EtherCatTransport {
                 "station {station:#06x} is in AL state {status:#06x}"
             )));
         }
-        let deadline = Instant::now() + self.timeout;
+        // A wait too long for the clock to say never ends.
+        let deadline = Instant::now().checked_add(self.timeout);
         loop {
-            let read = Datagram::at(Command::Fprd, station, TRANSMIT_MAILBOX, &[0; MAILBOX_SIZE])?;
+            let read = Datagram::at(Command::Fprd, station, TRANSMIT_MAILBOX, [0; MAILBOX_SIZE])?;
             if let Some(answer) = self.exchange(vec![read])?.first()
                 && answer.working_counter == 1
             {
                 return Ok(Message::decode(&answer.data)?.sdo);
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(protocol_error(
                     "the mailbox answer did not come before the deadline",
                 ));
@@ -356,7 +339,7 @@ impl EtherCatTransport {
 #[cfg(feature = "default")]
 impl Loopback for EtherCatTransport {
     fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Named(&[context::property::ETHERCAT_STATION_ADDRESS])
+        ArrivalIdentity::Named(&[ETHERCAT_STATION_ADDRESS])
     }
 
     /// The slave holding what the master wrote, until it is uploaded back.
@@ -454,9 +437,7 @@ mod tests {
         let arrived = loopback.round(b"one mailbox").expect("round");
         assert_eq!(arrived.bytes, b"one mailbox");
         assert_eq!(arrived.origin_uri, "ethercat://loopback/0x1001/0x2000/0");
-        let long: Vec<u8> = (0..3000u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long: Vec<u8> = (0..=u8::MAX).cycle().take(3000).collect();
         assert_eq!(loopback.round(&long).expect("segments").bytes, long);
         assert!(loopback.ceiling().is_none());
         assert!(loopback.refuses(&long).is_none());

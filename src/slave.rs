@@ -31,21 +31,11 @@ pub const AL_STATUS: u16 = 0x0130;
 pub const OPERATIONAL: u16 = 0x0008;
 
 /// One slave.
+#[derive(Debug)]
 pub struct Slave {
     station: u16,
     sdo: Server,
     transmit_mailbox: Option<Vec<u8>>,
-}
-
-/// The SDO server has no `Debug` of its own: its dictionary is left out.
-impl std::fmt::Debug for Slave {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Slave")
-            .field("station", &self.station)
-            .field("transmit_mailbox", &self.transmit_mailbox)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Slave {
@@ -115,20 +105,14 @@ impl Slave {
     }
 
     fn read(&mut self, offset: u16, data: &mut [u8]) -> bool {
-        let bytes = match offset {
-            STATION_ADDRESS => self.station.to_le_bytes().to_vec(),
-            AL_STATUS => OPERATIONAL.to_le_bytes().to_vec(),
+        match offset {
+            STATION_ADDRESS => fill(data, &self.station.to_le_bytes()),
+            AL_STATUS => fill(data, &OPERATIONAL.to_le_bytes()),
             TRANSMIT_MAILBOX => match self.transmit_mailbox.take() {
-                Some(message) => message,
+                Some(message) => fill(data, &message),
                 None => return false,
             },
             _ => return false,
-        };
-        for (slot, byte) in data
-            .iter_mut()
-            .zip(bytes.iter().chain(std::iter::repeat(&0)))
-        {
-            *slot = *byte;
         }
         true
     }
@@ -151,8 +135,21 @@ impl Slave {
                 },
             },
         };
+        // An answer the mailbox cannot hold leaves it empty: the master's
+        // wait for it runs out, as on a slave that never answered.
         self.transmit_mailbox = answer.encode().ok();
         true
+    }
+}
+
+/// `data` read from memory holding `bytes`: as much of them as it has room
+/// for, and zeros past their end.
+fn fill(data: &mut [u8], bytes: &[u8]) {
+    for (slot, byte) in data
+        .iter_mut()
+        .zip(bytes.iter().chain(std::iter::repeat(&0)))
+    {
+        *slot = *byte;
     }
 }
 
@@ -218,6 +215,10 @@ impl Link for Segment {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test reads the datagrams it passed by their place in the frame"
+)]
 mod tests {
     use super::*;
     use canopen::sdo::Opening;
@@ -247,10 +248,10 @@ mod tests {
         let back = pass(
             &segment,
             &[
-                Datagram::at(Command::Brd, 0, AL_STATUS, &[0; 2]).expect("brd"),
-                Datagram::at(Command::Aprd, 0xffff, STATION_ADDRESS, &[0; 2]).expect("aprd"),
-                Datagram::at(Command::Fprd, 0x1002, STATION_ADDRESS, &[0; 2]).expect("fprd"),
-                Datagram::at(Command::Fprd, 0x1003, STATION_ADDRESS, &[0; 2]).expect("nobody"),
+                Datagram::at(Command::Brd, 0, AL_STATUS, [0; 2]).expect("brd"),
+                Datagram::at(Command::Aprd, 0xffff, STATION_ADDRESS, [0; 2]).expect("aprd"),
+                Datagram::at(Command::Fprd, 0x1002, STATION_ADDRESS, [0; 2]).expect("fprd"),
+                Datagram::at(Command::Fprd, 0x1003, STATION_ADDRESS, [0; 2]).expect("nobody"),
             ],
         );
         assert_eq!(
@@ -276,7 +277,7 @@ mod tests {
         let empty = pass(
             &segment,
             &[
-                Datagram::at(Command::Fprd, 0x1001, TRANSMIT_MAILBOX, &[0; MAILBOX_SIZE])
+                Datagram::at(Command::Fprd, 0x1001, TRANSMIT_MAILBOX, [0; MAILBOX_SIZE])
                     .expect("fprd"),
             ],
         );
@@ -294,7 +295,7 @@ mod tests {
                 Command::Fpwr,
                 0x1001,
                 RECEIVE_MAILBOX,
-                &ask.encode().expect("encode"),
+                ask.encode().expect("encode"),
             )
             .expect("fpwr")],
         );
@@ -303,7 +304,7 @@ mod tests {
         let answer = pass(
             &segment,
             &[
-                Datagram::at(Command::Fprd, 0x1001, TRANSMIT_MAILBOX, &[0; MAILBOX_SIZE])
+                Datagram::at(Command::Fprd, 0x1001, TRANSMIT_MAILBOX, [0; MAILBOX_SIZE])
                     .expect("fprd"),
             ],
         );
@@ -330,8 +331,8 @@ mod tests {
         let garbage = pass(
             &segment,
             &[
-                Datagram::at(Command::Fpwr, 0x1001, RECEIVE_MAILBOX, &[0xff; 8]).expect("fpwr"),
-                Datagram::at(Command::Fprd, 0x1001, TRANSMIT_MAILBOX, &[0; MAILBOX_SIZE])
+                Datagram::at(Command::Fpwr, 0x1001, RECEIVE_MAILBOX, [0xff; 8]).expect("fpwr"),
+                Datagram::at(Command::Fprd, 0x1001, TRANSMIT_MAILBOX, [0; MAILBOX_SIZE])
                     .expect("fprd"),
             ],
         );
