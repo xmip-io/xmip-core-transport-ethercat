@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A wire parser: what the wire says is counted and indexed checked
+// (learn-rust-design.md rule 13).
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that are objects in an `EtherCAT` slave's dictionary. One
 //! object — an index and a subindex on one station — is one Stream:
@@ -92,7 +98,7 @@ const LOOPBACK_STATION: u16 = 0x1001;
 
 /// The master's side of one link, addressing one station's one object.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EtherCatTransport {
     link: Arc<dyn Link>,
     source: Mac,
@@ -154,24 +160,14 @@ impl EtherCatTransport {
             datagram::ETHERTYPE,
             &payload,
         )?)?;
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            if let Some(frame) = self.link.receive(self.timeout)? {
-                if frame.ethertype == datagram::ETHERTYPE
-                    && let Ok(back) = datagram::decode(&frame.payload)
-                    && back.first().is_some_and(|first| first.index == index)
-                {
-                    return Ok(back);
-                }
-                continue;
-            }
-            if Instant::now() >= deadline {
-                return Err(protocol_error(
-                    "the ring did not answer before the deadline",
-                ));
-            }
-            std::thread::yield_now();
-        }
+        let back = self.link.awaiting(self.timeout, |frame| {
+            // A frame that is not this exchange coming back is not ours.
+            Ok(frame
+                .filter(|frame| frame.ethertype == datagram::ETHERTYPE)
+                .and_then(|frame| datagram::decode(&frame.payload).ok())
+                .filter(|back| back.first().is_some_and(|first| first.index == index)))
+        })?;
+        back.ok_or_else(|| protocol_error("the ring did not answer before the deadline"))
     }
 
     /// How many slaves are on the ring: a broadcast read's working counter.
@@ -179,8 +175,8 @@ impl EtherCatTransport {
     /// # Errors
     /// As [`Self::exchange`].
     pub fn count(&self) -> Result<u16> {
-        let back = self.exchange(vec![Datagram::at(Command::Brd, 0, AL_STATUS, &[0; 2])?])?;
-        Ok(back.first().map_or(0, |first| first.working_counter))
+        let back = self.exchange(vec![Datagram::at(Command::Brd, 0, AL_STATUS, [0; 2])?])?;
+        Ok(back.first().map_or_default(|first| first.working_counter))
     }
 
     /// One mailbox call to `station`: the message into its receive
@@ -189,33 +185,42 @@ impl EtherCatTransport {
     ///
     /// # Errors
     /// A station that is not there, not operational, or does not answer.
-    pub fn call(&self, station: u16, sdo: &Sdo) -> Result<Sdo> {
+    pub fn call(&self, station: u16, sdo: Sdo) -> Result<Sdo> {
         let counter = (self.next_index.load(Ordering::Relaxed) & 0x07).max(1);
-        let sdo = sdo.clone();
         let message = Message { counter, sdo }.encode()?;
         let back = self.exchange(vec![
-            Datagram::at(Command::Fpwr, station, RECEIVE_MAILBOX, &message)?,
-            Datagram::at(Command::Fprd, station, AL_STATUS, &[0; 2])?,
+            Datagram::at(Command::Fpwr, station, RECEIVE_MAILBOX, message)?,
+            Datagram::at(Command::Fprd, station, AL_STATUS, [0; 2])?,
         ])?;
         if back.iter().any(|datagram| datagram.working_counter != 1) {
             return Err(protocol_error(format!(
                 "station {station:#06x} is not on the ring"
             )));
         }
-        let status = u16::from_le_bytes([back[1].data[0], back[1].data[1]]);
+        let status = back
+            .get(1)
+            .and_then(|al| al.data.first_chunk())
+            .map(|status| u16::from_le_bytes(*status))
+            .ok_or_else(|| {
+                protocol_error(format!(
+                    "station {station:#06x} answered without its AL status"
+                ))
+            })?;
         if status != OPERATIONAL {
             return Err(protocol_error(format!(
                 "station {station:#06x} is in AL state {status:#06x}"
             )));
         }
-        let deadline = Instant::now() + self.timeout;
+        // A wait too long for the clock to say never ends.
+        let deadline = Instant::now().checked_add(self.timeout);
         loop {
-            let read = Datagram::at(Command::Fprd, station, TRANSMIT_MAILBOX, &[0; MAILBOX_SIZE])?;
-            let back = self.exchange(vec![read])?;
-            if back[0].working_counter == 1 {
-                return Ok(Message::decode(&back[0].data)?.sdo);
+            let read = Datagram::at(Command::Fprd, station, TRANSMIT_MAILBOX, [0; MAILBOX_SIZE])?;
+            if let Some(answer) = self.exchange(vec![read])?.first()
+                && answer.working_counter == 1
+            {
+                return Ok(Message::decode(&answer.data)?.sdo);
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(protocol_error(
                     "the mailbox answer did not come before the deadline",
                 ));
@@ -241,12 +246,7 @@ impl EtherCatTransport {
 
     /// The station and object a target names, or the configured ones.
     fn resolve(&self, target: &str) -> Result<(u16, u16, u8)> {
-        let path = match Target::under(Self::SCHEMES, target)
-            .map(|named| (named.authority(), named.path()))
-        {
-            Some((_, path)) => path,
-            None => target,
-        };
+        let path = Target::under(Self::SCHEMES, target).map_or(target, |named| named.path());
         let Some(path) = transport::destination::named(path) else {
             return Ok((self.station, self.index, self.subindex));
         };
@@ -333,7 +333,7 @@ impl EtherCatTransport {
 #[cfg(feature = "default")]
 impl Loopback for EtherCatTransport {
     fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Named(&[context::property::ETHERCAT_STATION_ADDRESS])
+        ArrivalIdentity::Named(&[ETHERCAT_STATION_ADDRESS])
     }
 
     /// The slave holding what the master wrote, until it is uploaded back.
@@ -425,9 +425,7 @@ mod tests {
         let arrived = loopback.round(b"one mailbox").expect("round");
         assert_eq!(arrived.bytes, b"one mailbox");
         assert_eq!(arrived.origin_uri, "ethercat://loopback/0x1001/0x2000/0");
-        let long: Vec<u8> = (0..3000u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long: Vec<u8> = (0..=u8::MAX).cycle().take(3000).collect();
         assert_eq!(loopback.round(&long).expect("segments").bytes, long);
         assert!(loopback.ceiling().is_none());
         assert!(loopback.refuses(&long).is_none());
