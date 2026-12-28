@@ -302,6 +302,10 @@ impl Transport for EtherCatTransport {
         transport::Sending::Gathered("one CoE SDO download carries the whole object")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a CoE SDO upload reads the whole object")
+    }
+
     /// One download of `bytes` to the object `target` names.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
